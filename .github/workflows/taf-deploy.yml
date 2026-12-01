@@ -1,0 +1,140 @@
+
+name: TAF Auto Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "TAF version"
+        required: true
+        default: "v0.3.1"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate and package TAF
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+          from pathlib import PurePosixPath
+
+          version = os.environ["VERSION"]
+
+          if not re.fullmatch(r"v\d+\.\d+\.[1-9]", version):
+              raise SystemExit("Internal test version blocked")
+
+          source = f"TAF_{version}_GitHub_Source.zip"
+          output = f"TAF_{version}_CurseForge.zip"
+
+          with zipfile.ZipFile(source) as src:
+              files = {}
+
+              for item in src.infolist():
+                  name = item.filename
+                  path = PurePosixPath(name)
+
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit("Unsafe ZIP path")
+
+                  if item.is_dir():
+                      continue
+
+                  if not name.startswith("TAF/"):
+                      continue
+
+                  if name.startswith("TAF/Audit/Tests/"):
+                      continue
+
+                  if name in files:
+                      raise SystemExit("Duplicate ZIP entry")
+
+                  files[name] = src.read(item)
+
+              toc = files["TAF/TAF.toc"].decode("utf-8-sig")
+
+              versions = re.findall(
+                  r"^##\s*Version:\s*(\S+)\s*$",
+                  toc, re.M
+              )
+
+              if versions != [version[1:]]:
+                  raise SystemExit("TOC version mismatch")
+
+              interfaces = re.findall(
+                  r"^##\s*Interface:\s*(\S+)\s*$",
+                  toc, re.M
+              )
+
+              if interfaces != ["16001"]:
+                  raise SystemExit("Forever interface mismatch")
+
+              for line in toc.splitlines():
+                  line = line.strip()
+                  if line and not line.startswith("#"):
+                      name = "TAF/" + line.replace("\\", "/")
+                      if name not in files:
+                          raise SystemExit(f"Missing file: {name}")
+
+              with zipfile.ZipFile(
+                  output, "w", zipfile.ZIP_DEFLATED
+              ) as dst:
+                  for name, data in files.items():
+                      dst.writestr(name, data)
+
+          print("Package validation successful")
+          print("Version:", version)
+          print("Package:", output)
+          print("Files:", len(files))
+          PY
+
+      - name: Verify CurseForge API
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_PROJECT_ID: ${{ vars.CF_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CF_API_TOKEN"
+          test "$CF_PROJECT_ID" = "1841584"
+
+          curl --fail --silent --show-error \
+            --max-time 30 \
+            -H "X-Api-Token: $CF_API_TOKEN" \
+            https://wow.curseforge.com/api/game/versions \
+            -o game-versions.json
+
+          python3 - <<'PY'
+          import json
+
+          with open("game-versions.json") as f:
+              versions = json.load(f)
+
+          if not isinstance(versions, list):
+              raise SystemExit("Unexpected API response")
+
+          print("CurseForge API connection successful")
+
+          for v in versions:
+              print(v.get("id"), v.get("name"),
+                    v.get("gameVersionTypeID"))
+          PY
+
+      - name: Dry run complete
+        run: |
+          echo "Validation completed."
+          echo "No files uploaded to CurseForge."
