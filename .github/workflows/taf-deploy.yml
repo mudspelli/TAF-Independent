@@ -1,96 +1,124 @@
-name: TAF Auto Deploy
+                  if found != [expected]:
+                      raise SystemExit(f'TOC {field} mismatch')
+              for line in toc.splitlines():
+                  line = line.strip()
+                  if line and not line.startswith('#'):
+                      name = 'TAF/' + line.replace('\\', '/')
+                      if name not in files:
+                          raise SystemExit(f'Missing TOC file: {name}')
+              changelog = src.read('CHANGELOG.md').decode('utf-8-sig')
+              # Extract all headings and text for this public version only.
+              sections, active = [], False
+              for line in changelog.splitlines():
+                  heading = re.match(r'^#{2,6}\s+(v\d+\.\d+\.\d+(?:-hotfix[1-9]\d*)?)(?=\s|$)', line)
+                  if heading:
+                      active = heading.group(1) == v
+                  elif re.match(r'^##\s+', line):
+                      active = False
+                  if active:
+                      sections.append(line)
+              notes = '\n'.join(sections).strip()
+              if not notes or not any(line.lstrip().startswith(('- ', '* ')) for line in sections):
+                  raise SystemExit('Version-specific changelog missing')
 
-on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'TAF public version'
-        required: true
-        default: 'v0.3.2-hotfix1'
-        type: string
-      deploy:
-        description: 'Actually upload and publish'
-        required: true
-        default: false
-        type: boolean
-      release_type:
-        description: 'CurseForge file type'
-        required: true
-        default: beta
-        type: choice
-        options:
-          - beta
-          - release
-      confirmation:
-        description: 'For deployment: DEPLOY v0.3.2-hotfix1 (match your version)'
-        required: false
-        type: string
+          # Fixed entry timestamps make the install archive reproducible.
+          with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as dst:
+              for name in sorted(files):
+                  entry = zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0))
+                  entry.compress_type = zipfile.ZIP_DEFLATED
+                  entry.external_attr = 0o100644 << 16
+                  dst.writestr(entry, files[name])
+          Path('release-notes.md').write_text(notes + '\n', encoding='utf-8')
+          metadata = {
+              'changelog': notes,
+              'changelogType': 'markdown',
+              'displayName': f'TAF Independent {v.replace("-hotfix", " Hotfix ")}',
+              'gameVersions': [int(os.environ['CF_GAME_VERSION_ID'])],
+              'releaseType': os.environ['RELEASE_TYPE'],
+          }
+          Path('cf-metadata.json').write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
+          print('Validated:', output, 'files:', len(files))
+          print('SHA256:', hashlib.sha256(Path(output).read_bytes()).hexdigest())
+          PY
 
-permissions:
-  contents: write
-
-concurrency:
-  group: taf-public-deploy
-  cancel-in-progress: false
-
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      VERSION: ${{ inputs.version }}
-      DEPLOY: ${{ inputs.deploy }}
-      RELEASE_TYPE: ${{ inputs.release_type }}
-      CONFIRMATION: ${{ inputs.confirmation }}
-      CF_PROJECT_ID: ${{ vars.CF_PROJECT_ID }}
-      CF_GAME_VERSION_ID: ${{ vars.CF_GAME_VERSION_ID }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Validate and package TAF
+      - name: Verify CurseForge game version
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
+          set -euo pipefail
+          test -n "$CF_API_TOKEN"
+          curl --fail --silent --show-error --max-time 30 \
+            -H "X-Api-Token: $CF_API_TOKEN" \
+            https://wow.curseforge.com/api/game/versions \
+            -o game-versions.json
           python3 - <<'PY'
-          import os, re, json, zipfile, stat, hashlib
-          from pathlib import Path, PurePosixPath
+          import json, os
+          versions = json.load(open('game-versions.json'))
+          expected = int(os.environ['CF_GAME_VERSION_ID'])
+          if not any(v.get('id') == expected and v.get('name') == '1.60.1'
+                     and v.get('gameVersionTypeID') == 88568 for v in versions):
+              raise SystemExit('Forever game version not found')
+          print('Forever 1.60.1 verified')
+          PY
 
-          v = os.environ['VERSION']
-          live = os.environ['DEPLOY'] == 'true'
-          if os.environ['GITHUB_REF'] != 'refs/heads/main':
-              raise SystemExit('Only main branch is allowed')
-          match = re.fullmatch(r'v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.[1-9])(?:-hotfix([1-9]\d*))?', v)
-          if not match:
-              raise SystemExit('Internal test version blocked')
-          if live and tuple(map(int, match.group(1).split('.'))) <= (0, 3, 1):
-              raise SystemExit('Previously published version blocked')
-          if live and os.environ['CONFIRMATION'] != f'DEPLOY {v}':
-              raise SystemExit('Explicit deployment confirmation required')
-          if os.environ['RELEASE_TYPE'] not in ('beta', 'release'):
-              raise SystemExit('Invalid release type')
-          if os.environ['CF_PROJECT_ID'] != '1841584' or os.environ['CF_GAME_VERSION_ID'] != '17053':
-              raise SystemExit('Unexpected CurseForge project or game version')
+      - name: Dry run complete
+        if: ${{ !inputs.deploy }}
+        run: echo 'Validation completed. No release or upload performed.'
 
-          source = f'TAF_{v}_GitHub_Source.zip'
-          output = f'TAF_{v}_CurseForge.zip'
-          files, seen = {}, set()
-          with zipfile.ZipFile(source) as src:
-              for item in src.infolist():
-                  name = item.filename
-                  path = PurePosixPath(name)
-                  if path.is_absolute() or '..' in path.parts or '\\' in name:
-                      raise SystemExit('Unsafe ZIP path')
-                  if stat.S_ISLNK(item.external_attr >> 16):
-                      raise SystemExit('ZIP symlink blocked')
-                  if item.is_dir():
-                      continue
-                  if name.casefold() in seen:
-                      raise SystemExit('Duplicate ZIP entry')
-                  seen.add(name.casefold())
-                  if name.startswith('TAF/') and not name.startswith('TAF/Audit/Tests/'):
-                      files[name] = src.read(item)
-              toc = files['TAF/TAF.toc'].decode('utf-8-sig')
-              for field, expected in [('Version', v[1:]), ('Interface', '16001')]:
-                  found = re.findall(r'^##\s*' + field + r':[ \t]*(\S+)[ \t]*$', toc, re.M)
+      - name: Reserve version with GitHub draft release
+        if: ${{ inputs.deploy }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[].tag_name' > existing-releases.txt
+          if grep -Fxq "$VERSION" existing-releases.txt; then
+            echo 'Release or draft already exists; inspect before retrying.'
+            exit 1
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" \
+            --jq '.[].name' > existing-tags.txt
+          if grep -Fxq "$VERSION" existing-tags.txt; then
+            echo 'Tag already exists; inspect before proceeding.'
+            exit 1
+          fi
+          flags=()
+          if [[ "$RELEASE_TYPE" == beta ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" \
+            "TAF_${VERSION}_CurseForge.zip" "TAF_${VERSION}_GitHub_Source.zip" \
+            --target "$GITHUB_SHA" --draft "${flags[@]}" \
+            --title "TAF Independent $VERSION" --notes-file release-notes.md
+
+      - name: Upload to CurseForge (once)
+        if: ${{ inputs.deploy }}
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 180 \
+            -H "X-Api-Token: $CF_API_TOKEN" \
+            --form-string "metadata=$(cat cf-metadata.json)" \
+            -F "file=@TAF_${VERSION}_CurseForge.zip" \
+            "https://wow.curseforge.com/api/projects/${CF_PROJECT_ID}/upload-file" \
+            -o cf-response.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result = json.loads(Path('cf-response.json').read_text())
+          fid = result.get('id')
+          if type(fid) is not int or fid <= 0:
+              raise SystemExit('Upload status unclear; inspect CurseForge manually')
+          print('CurseForge accepted upload; file ID:', fid)
+          with open('release-notes.md', 'a', encoding='utf-8') as f:
+              f.write(f'\nCurseForge file ID: {fid} (approval may be pending).\n')
+          PY
+
+      - name: Publish GitHub release
+        if: ${{ inputs.deploy }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "$VERSION" --draft=false --notes-file release-notes.md
+          echo 'GitHub release published. Check CurseForge moderation status.'
