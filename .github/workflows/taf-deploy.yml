@@ -1,3 +1,99 @@
+name: TAF Auto Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'TAF public version'
+        required: true
+        default: 'v0.3.2-hotfix1'
+        type: string
+      deploy:
+        description: 'Actually upload and publish'
+        required: true
+        default: false
+        type: boolean
+      release_type:
+        description: 'CurseForge file type'
+        required: true
+        default: beta
+        type: choice
+        options:
+          - beta
+          - release
+      confirmation:
+        description: 'For deployment: DEPLOY v0.3.2-hotfix1 (match your version)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: taf-public-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ inputs.version }}
+      DEPLOY: ${{ inputs.deploy }}
+      RELEASE_TYPE: ${{ inputs.release_type }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      CF_PROJECT_ID: ${{ vars.CF_PROJECT_ID }}
+      CF_GAME_VERSION_ID: ${{ vars.CF_GAME_VERSION_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate and package TAF
+        run: |
+          python3 - <<'PY'
+          import os, re, json, zipfile, stat, hashlib
+          from pathlib import Path, PurePosixPath
+
+          v = os.environ['VERSION']
+          live = os.environ['DEPLOY'] == 'true'
+          if os.environ['GITHUB_REF'] != 'refs/heads/main':
+              raise SystemExit('Only main branch is allowed')
+          match = re.fullmatch(r'v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.[1-9])(?:-hotfix([1-9]\d*))?', v)
+          if not match:
+              raise SystemExit('Internal test version blocked')
+          if live and tuple(map(int, match.group(1).split('.'))) <= (0, 3, 1):
+              raise SystemExit('Previously published version blocked')
+          if live and os.environ['CONFIRMATION'] != f'DEPLOY {v}':
+              raise SystemExit('Explicit deployment confirmation required')
+          if os.environ['RELEASE_TYPE'] not in ('beta', 'release'):
+              raise SystemExit('Invalid release type')
+          if os.environ['CF_PROJECT_ID'] != '1841584' or os.environ['CF_GAME_VERSION_ID'] != '17053':
+              raise SystemExit('Unexpected CurseForge project or game version')
+
+          source = f'TAF_{v}_GitHub_Source.zip'
+          output = f'TAF_{v}_CurseForge.zip'
+          files, seen = {}, set()
+          with zipfile.ZipFile(source) as src:
+              for item in src.infolist():
+                  name = item.filename
+                  path = PurePosixPath(name)
+                  if path.is_absolute() or '..' in path.parts or '\\' in name:
+                      raise SystemExit('Unsafe ZIP path')
+                  if stat.S_ISLNK(item.external_attr >> 16):
+                      raise SystemExit('ZIP symlink blocked')
+                  if item.is_dir():
+                      continue
+                  if name.casefold() in seen:
+                      raise SystemExit('Duplicate ZIP entry')
+                  seen.add(name.casefold())
+                  if name.startswith('TAF/') and not name.startswith('TAF/Audit/Tests/'):
+                      files[name] = src.read(item)
+              toc = files['TAF/TAF.toc'].decode('utf-8-sig')
+              for field, expected in [('Version', v[1:]), ('Interface', '16001')]:
+                  found = re.findall(r'^##\s*' + field + r':[ \t]*(\S+)[ \t]*$', toc, re.M)
                   if found != [expected]:
                       raise SystemExit(f'TOC {field} mismatch')
               for line in toc.splitlines():
@@ -122,3 +218,4 @@
           set -euo pipefail
           gh release edit "$VERSION" --draft=false --notes-file release-notes.md
           echo 'GitHub release published. Check CurseForge moderation status.'
+
